@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sqlite3
+import time
 from collections import namedtuple
 
 from georgia_data import sanity
@@ -259,17 +260,38 @@ class Store:
         return rows, total
 
 
+OPEN_ATTEMPTS = 4
+_OPEN_BACKOFF_S = 0.25
+
+
 def open_store(data_dir):
     """Open (creating a 0700 dir and the schema if missing). Returns None when the location is unusable."""
     try:
         if not os.path.isdir(data_dir):
             os.makedirs(data_dir, mode=0o700, exist_ok=True)
             os.chmod(data_dir, 0o700)
-        conn = sqlite3.connect(os.path.join(data_dir, DB_NAME), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
-        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        conn.execute("PRAGMA journal_mode=WAL")
-        for statement in SCHEMA:
-            conn.execute(statement)
-    except (OSError, sqlite3.Error):
+    except OSError:
         return None
-    return Store(conn)
+    # Two first-ever opens at once: switching a new file to WAL can answer "database is locked" without waiting
+    # on busy_timeout, so one writer got no store (S1527 ship gate, under suite load). Retry briefly, then give up.
+    for attempt in range(OPEN_ATTEMPTS):
+        conn = None
+        try:
+            conn = sqlite3.connect(os.path.join(data_dir, DB_NAME), timeout=BUSY_TIMEOUT_MS / 1000,
+                                   isolation_level=None)
+            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            for statement in SCHEMA:
+                conn.execute(statement)
+            return Store(conn)
+        except sqlite3.OperationalError as e:
+            if conn is not None:
+                conn.close()
+            if "locked" not in str(e) and "busy" not in str(e):
+                return None
+            time.sleep(_OPEN_BACKOFF_S * (attempt + 1))
+        except (OSError, sqlite3.Error):
+            if conn is not None:
+                conn.close()
+            return None
+    return None
